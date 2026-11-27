@@ -10,7 +10,7 @@
 
 #define DEBUG
 #define HAS_DISPLAY
-#define USE_SSL_
+#define USE_SSL
 #define ENYEM
 
 // temperature sensors
@@ -21,12 +21,7 @@
 #define ONE_WIRE_BUS 10 // thermometer, OneWire communication, esp8266
 
 // command buttons
-#ifdef ENYEM
-#define PIN_UP 16 // D0
-#define PIN_DOWN 5 // D1
-#else
 #define PIN_UP 14 // D5
 #define PIN_DOWN 12 // D6
-#endif
 
 #endif /* DZTHERMOSTAT_CONFIG_H_ */

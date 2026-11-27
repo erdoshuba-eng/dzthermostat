@@ -5,14 +5,9 @@
 #include <Arduino.h>
 #if defined(ESP32)
 	#include <WebServer.h>
-	#include <HTTPClient.h>
-	// #include "mbedtls/md.h"   // HMAC
 #elif defined(ESP8266)
 // #else
 	#include <ESP8266WebServer.h>
-	#include <ESP8266HTTPClient.h>
-	// #include <bearssl/bearssl_hmac.h>
-	// #include <bearssl/bearssl_hash.h>
 #endif
 #include <LittleFS.h>
 #include <ArduinoJson.h>
@@ -42,7 +37,7 @@
 #endif
 
 extern const char* deviceId;
-String ver = "1.0.0";
+String ver = "1.0.1";
 
 // --------------- configuration
 struct Config {
@@ -59,8 +54,12 @@ Config config;
 const char* configFileName = "/config.ini";
 
 // network
-bool paramsAccepted = false; // indicates stored wifi credentials are ok
+#define WIFI_CONNECT_TIMEOUT 20000 // ms to wait for one connection attempt
+#define WIFI_MAX_FAILED_ATTEMPTS 3 // fall back to AP mode after this many failed attempts, credentials never worked
+#define WIFI_MAX_FAILED_ATTEMPTS_ACCEPTED 15 // the same for credentials that already worked (15 x 20 s = 5 min, time for the router to boot)
+#define WIFI_AP_TIMEOUT (10UL * 60 * 1000) // ms in AP mode without clients before retrying the WiFi (accepted credentials only)
 int8_t failedConnectAttempts = 0;
+unsigned long apStartedAt = 0;
 bool networkOk = false; // indicates current internet/network access
 unsigned long lastWiFiConnectTrial;
 // unsigned long lastLEDToggle;
@@ -70,6 +69,10 @@ extern const char* ROOT_CA;
 ESP8266WebServer webServer(80);
 bool webServerInitialized = false;
 unsigned long lastAlivePublished;
+#define MONITOR_PERIOD 5000UL // ms between two monitor server communication rounds
+#define MONITOR_BACKOFF_MIN 60000UL // ms to wait after the monitor server was unreachable
+#define MONITOR_BACKOFF_MAX 300000UL // the wait is doubled after each failure up to this
+unsigned long monitorInterval = MONITOR_PERIOD;
 // WiFiUDP udpListener;
 
 // temparature sensors
@@ -87,9 +90,18 @@ static unsigned long tempConversionWaitMs = 750;
 bool displEnabled = true; // will be false if the displw cannot be initialized
 bool btnUpPressed = false;
 bool btnDownPressed = false;
+#define REF_TEMP_SAVE_DELAY 5000 // ms after the last reference temperature change before it is saved to flash
+unsigned long lastRefTempChangeMs = 0;
+volatile uint8_t upClicks = 0, downClicks = 0;
+volatile uint32_t lastUpMs = 0, lastDownMs = 0;
+
+IRAM_ATTR void onBtnUp()   { uint32_t t = millis(); if (t - lastUpMs   > 200) { upClicks++;   lastUpMs = t; } }
+IRAM_ATTR void onBtnDown() { uint32_t t = millis(); if (t - lastDownMs > 200) { downClicks++; lastDownMs = t; } }
 
 // void announceTemperatures();
 void connectToWiFi();
+void manageWiFi();
+void setupConfigRoutes();
 void doCommunication();
 void enableReadTemperature();
 void readTemperatures();
@@ -102,7 +114,6 @@ void manageSystem();
 bool saveSettings();
 void serveFile(String);
 void setupWebServer();
-IPAddress strToIp(const char *);
 void updateDisplay();
 
 void setup() {
@@ -115,6 +126,9 @@ void setup() {
 #endif
 	pinMode(PIN_UP, INPUT); // button to rise reference temperature
 	pinMode(PIN_DOWN, INPUT); // button to lower reference temperature
+	// detect button press using hardware interrupts, so we can detect button press even if the main loop is busy
+	attachInterrupt(digitalPinToInterrupt(PIN_UP),   onBtnUp,   RISING);
+	attachInterrupt(digitalPinToInterrupt(PIN_DOWN), onBtnDown, RISING);
 	// pinMode(PIN_LED, OUTPUT);
 	// digitalWrite(PIN_LED, HIGH);
 
@@ -163,14 +177,11 @@ void setup() {
 }
 
 void loop() {
+	manageWiFi();
 	if (WiFi.getMode() == WIFI_AP) {
 		webServer.handleClient(); // HTTP server listening to requests
 	} else {
-		if (!WiFi.isConnected()) {
-			if (millis() - lastWiFiConnectTrial > 20 * 1000) {
-				connectToWiFi();
-			}
-		} else {
+		if (WiFi.isConnected()) {
 			doCommunication();
 			// HTTP server listening to requests
 			webServer.handleClient();
@@ -279,86 +290,110 @@ void displayLoadingStep(String msg) {
 // Network communication
 //*******************
 
-void connectToWiFi() {
-	int i = 0;
-	displayLoadingStep("connecting to WiFi");
-/*
-	if (!paramsAccepted) {
-		if (strcmp(config.name, "_monitor_") == 0 || failedConnectAttempts == 3) {
-			// start AP mode
-  		WiFi.mode(WIFI_AP); // mode ap
-			WiFi.softAP("monitor_config");
-			IPAddress ip = WiFi.softAPIP();
-			setupWebServer();
+/**
+ * Switch to access point mode, so the WiFi parameters can be set from a browser
+ */
+void startAccessPoint() {
+	WiFi.disconnect();
+	WiFi.mode(WIFI_AP); // mode ap
+	WiFi.softAP("thermostat_config");
+	apStartedAt = millis();
+	failedConnectAttempts = 0;
+	// the web server is started in setup() after connectToWiFi(), so the config routes are added there
+	// if AP mode is entered later from loop(), they have to be added here
+	if (webServerInitialized) { setupConfigRoutes(); }
 #ifdef DEBUG
-			Serial.print("AP IP address: ");
-			Serial.println(ip);
+	Serial.print("AP IP address: ");
+	Serial.println(WiFi.softAPIP());
 #endif
-			return;
-		}
-	}*/
+}
+
+/**
+ * Start a connection attempt and return immediately. The result is evaluated by manageWiFi() in loop().
+ */
+void connectToWiFi() {
+	displayLoadingStep("connecting to WiFi");
+	// never configured (no config.ini): go straight to AP mode
+	if (!config.paramsAccepted && (strcmp(config.name, "_thermostat_") == 0 || config.ssid[0] == '\0')) {
+		startAccessPoint();
+		return;
+	}
 //  WiFi.persistent(false);
 //  WiFi.setSleepMode(WIFI_NONE_SLEEP, 0);
 	WiFi.mode(WIFI_STA); // mode station
 	WiFi.setHostname(config.name);
 	// WiFi.config(config.ip, strToIp(config.gw), strToIp(config.nm), IPAddress(8, 8, 8, 8));
-	WiFi.config(strToIp(config._ip), strToIp(config.gw), strToIp(config.nm), IPAddress(8, 8, 8, 8));
+	// DNS: the router first, it answers locally even without internet (a lookup to an unreachable
+	// DNS server blocks for seconds); 8.8.8.8 only as a fallback
+	WiFi.config(strToIp(config._ip), strToIp(config.gw), strToIp(config.nm), strToIp(config.gw), IPAddress(8, 8, 8, 8));
 	WiFi.begin(config.ssid, config.psw); // start connecting
-	while (WiFi.status() != WL_CONNECTED && i < 30) {
-		delay(500);
-		i++;
+	WiFi.setAutoReconnect(true);
+	// keep the radio awake: with modem sleep incoming requests are delayed and broadcasts can be lost
+	WiFi.setSleepMode(WIFI_NONE_SLEEP);
+	lastWiFiConnectTrial = millis();
+}
+
+/**
+ * Non-blocking WiFi supervision, called from loop().
+ * An attempt that is not connected after WIFI_CONNECT_TIMEOUT counts as failed. After too many
+ * failures the device falls back to AP mode, so the WiFi parameters can be changed (e.g. new
+ * router or password). Credentials that have already worked (paramsAccepted) get many more
+ * attempts, because after a power outage the router may boot slower than the device.
+ * With accepted credentials the AP mode is left again after WIFI_AP_TIMEOUT if nobody is
+ * connected to it, so a router that was down even longer is still found.
+ */
+void manageWiFi() {
+	if (WiFi.getMode() == WIFI_AP) {
+		if (config.paramsAccepted && WiFi.softAPgetStationNum() == 0 && millis() - apStartedAt > WIFI_AP_TIMEOUT) {
 #ifdef DEBUG
-    	Serial.print(".");
+			Serial.println("AP timeout, retrying the WiFi connection");
 #endif
+			WiFi.softAPdisconnect(true);
+			connectToWiFi();
+		}
+		return;
 	}
 
-#ifdef DEBUG
-	Serial.println();
-#endif
-	networkOk = false;
 	if (WiFi.isConnected()) {
-		acceptWiFiParams();
-		networkOk = true;
-		WiFi.setHostname(config.name);
-//#ifdef DEBUG
-//    Serial.println();
-//    Serial.print("WiFi status code: ");
-//    Serial.println(WiFi.status());
-//#endif
+		if (!networkOk) { // just connected
+			networkOk = true;
+			failedConnectAttempts = 0;
+			acceptWiFiParams();
 #ifdef DEBUG
-		Serial.println("connected to " + String(config.ssid) + "\nIP address is: " + WiFi.localIP().toString() + "\nstrength: " + String(WiFi.RSSI()));
-		if (!WiFi.getAutoReconnect()) { Serial.println("auto reconnect is not enabled"); }
+			Serial.println("connected to " + String(config.ssid) + "\nIP address is: " + WiFi.localIP().toString() + "\nstrength: " + String(WiFi.RSSI()));
 #endif
-	} else {
-		failedConnectAttempts++;
-#ifdef DEBUG
-		String sNoNetwork = "no network";
-		Serial.println(sNoNetwork);
-#endif
+		}
+		return;
 	}
-	lastWiFiConnectTrial = millis();
+
+	if (networkOk) { // just lost the connection: give auto reconnect a full timeout window
+		networkOk = false;
+		lastWiFiConnectTrial = millis();
+#ifdef DEBUG
+		Serial.println("WiFi connection lost");
+#endif
+		return;
+	}
+
+	if (millis() - lastWiFiConnectTrial < WIFI_CONNECT_TIMEOUT) { return; }
+
+	// the attempt timed out
+	if (failedConnectAttempts < 127) { failedConnectAttempts++; }
+#ifdef DEBUG
+	Serial.println("no network, failed attempts: " + String(failedConnectAttempts) + ", status: " + String(WiFi.status()));
+#endif
+	int8_t maxAttempts = config.paramsAccepted ? WIFI_MAX_FAILED_ATTEMPTS_ACCEPTED : WIFI_MAX_FAILED_ATTEMPTS;
+	if (failedConnectAttempts >= maxAttempts) {
+		startAccessPoint();
+		return;
+	}
+	connectToWiFi(); // restart the attempt
 }
 
 
 //*******************
 // HTML communication
 //*******************
-
-IPAddress strToIp(const char * value) {
-	char* str_ip = (char *)malloc(16);
-	strcpy(str_ip, value);
-	uint8_t nr[4];
-	char* token;
-	char delim[] = ".";
-	uint8_t idx = 0;
-	token = strsep(&str_ip, delim);
-	while (token != NULL) {
-		nr[idx++] = atoi(token);
-		token = strsep(&str_ip, delim);
-	}
-	free(str_ip);
-	return IPAddress(nr[0], nr[1], nr[2], nr[3]);
-}
 
 /**
  * Returns the corresponding content type of the
@@ -493,15 +528,27 @@ void setupWebServer() {
 	webServer.on(subdirectory + "/bootstrap.min.css", []() { serveFile("bootstrap.min.css"); });
 
 	if (WiFi.getMode() == WIFI_AP) {
-		webServer.on(subdirectory + "/config.device", []() { serveFile("config.device.html"); });
-		webServer.on(subdirectory + "/config.device.js", []() { serveFile("config.device.js"); });
-		webServer.on(subdirectory + "/getConfig", getConfigDevice);
-		webServer.on(subdirectory + "/save/config/device", HTTP_POST, saveConfigDevice);
+		setupConfigRoutes();
 	} else {
 		// webServer.on(subdirectory + "/getState", sendState);
 	}
 
 	webServer.begin(); // start the server
+	webServerInitialized = true;
+}
+
+/**
+ * Routes for setting the WiFi parameters, only available in AP mode
+ */
+void setupConfigRoutes() {
+	static bool registered = false; // AP mode can be entered several times, register the routes only once
+	if (registered) { return; }
+	registered = true;
+	String subdirectory = "/thermostat";
+	webServer.on(subdirectory + "/config.device", []() { serveFile("config.device.html"); });
+	webServer.on(subdirectory + "/config.device.js", []() { serveFile("config.device.js"); });
+	webServer.on(subdirectory + "/getConfig", getConfigDevice);
+	webServer.on(subdirectory + "/save/config/device", HTTP_POST, saveConfigDevice);
 }
 
 /**
@@ -517,14 +564,16 @@ void publishStatus() {
 	JsonDocument doc = thermostat.getState();
 	String url = String(MONITOR_URL) + "/api/device/" + deviceId + "/heartbeat";
 	httpPost(url, doc, {{"X-Device-ID", deviceId}});
+	// mark the changes as published only if they arrived, otherwise they are sent again next time
+	if (httpLastStatus() >= 200 && httpLastStatus() < 300) { thermostat.stateSent(); }
 
-	thermostat.getGate().publishStatus();
+	// thermostat.getGate().publishStatus();
 }
 
 /**
  * The commands are coming from the web ui
  */
-void procesDeviceCommand(TDevice &device) {
+void processDeviceCommand(TDevice &device) {
 	String url = String(MONITOR_URL) + "/api/device/" + device._deviceId + "/command/next";
 	String response = httpGet(url, {{"X-Device-ID", deviceId}});
 	if (response == "") { return; }
@@ -551,14 +600,32 @@ void procesDeviceCommand(TDevice &device) {
  * Read and process commands one by one for every device
  */
 void processCommands() {
-	procesDeviceCommand(thermostat);
+	processDeviceCommand(thermostat);
 }
 
+/**
+ * Talk to the monitor server. While it is unreachable (e.g. no internet) the rounds are
+ * spaced out, so the failing requests do not keep blocking the local control.
+ */
 void doCommunication() {
-	if (millis() - lastAlivePublished < 5 * 1000) { return; }
+	if (millis() - lastAlivePublished < monitorInterval) { return; }
 
 	processCommands();
-	publishStatus();
+	bool reachable = httpLastStatus() > 0;
+	if (reachable) {
+		webServer.handleClient(); // serve waiting local requests between the monitor requests
+		publishStatus();
+		reachable = httpLastStatus() > 0;
+	}
+	if (reachable) {
+		monitorInterval = MONITOR_PERIOD;
+	} else {
+		// 1 min, then doubled up to 5 min
+		monitorInterval = monitorInterval < MONITOR_BACKOFF_MIN ? MONITOR_BACKOFF_MIN : min(monitorInterval * 2, MONITOR_BACKOFF_MAX);
+#ifdef DEBUG
+		Serial.println("monitor server unreachable (" + String(httpLastStatus()) + "), next try in " + String(monitorInterval / 1000) + " s");
+#endif
+	}
 	lastAlivePublished = millis();
 }
 
@@ -694,7 +761,7 @@ void readTemperatures() {
 	DeviceAddress deviceAddress; // temperature sensor address
 	for (uint8_t i = 0; i < sensorsCount; i++) {
 		if (!dtSensors.getAddress(deviceAddress, i)) { continue; }
-		float temperature = dtSensors.getTempC(deviceAddress) - 2.5; // calibration offset
+		float temperature = dtSensors.getTempC(deviceAddress) - 3; // calibration offset
 		if (temperature == DEVICE_DISCONNECTED_C) { continue; }
 		storeTemperature(deviceAddress, temperature);
 	}
@@ -730,6 +797,14 @@ void initDevices() {
 	// showLoadingStep("done", END, 500);
 }
 
+/**
+ * Change the reference temperature by one step, the config is stored later by manageSystem()
+ */
+void adjustRefTemperature(bool up) {
+	thermostat.adjustRefTemperature(up);
+	lastRefTempChangeMs = millis();
+}
+
 void detectButtonPress() {
 #ifdef LCD_28_TOUCH
 	bool istouched = ts.touched();
@@ -743,18 +818,26 @@ void detectButtonPress() {
 // 			Serial.println(p.y);
 // #endif
 			if (2800 < p.x && p.x < 3500 && 2600 < p.y && p.y < 3600) {
-				thermostat.adjustRefTemperature(true);
+				adjustRefTemperature(true);
 				updateDisplay();
 			}
 			if (2800 < p.x && p.x < 3500 && 500 < p.y && p.y < 1000) {
-				thermostat.adjustRefTemperature(false);
+				adjustRefTemperature(false);
 				updateDisplay();
 			}
 		}
 	}
 	wastouched = istouched;
+	return;
 #endif
 
+	noInterrupts(); uint8_t up = upClicks, down = downClicks; upClicks = downClicks = 0; interrupts();
+	if (up || down) {
+		while (up--)   adjustRefTemperature(true);
+		while (down--) adjustRefTemperature(false);
+		updateDisplay();
+	}
+/*
 	if (digitalRead(PIN_UP) == HIGH && !btnUpPressed) {
 		btnUpPressed = true; // prevent multiple button press detection
 		thermostat.adjustRefTemperature(true);
@@ -775,13 +858,19 @@ void detectButtonPress() {
 	if (digitalRead(PIN_DOWN) == LOW && btnDownPressed) {
 		btnDownPressed = false;
 		return;
-	}
+	}*/
 }
 
 void manageSystem() {
 	detectButtonPress();
+	// save the reference temperature once the user stopped adjusting it, not on every click
+	if (thermostat.hasChanged() && millis() - lastRefTempChangeMs > REF_TEMP_SAVE_DELAY) {
+		thermostat.storeConfig();
+	}
 	if (!WiFi.isConnected()) { return; }
 	if (thermostat.detectChanges("")) { updateDisplay(); }
+	thermostat.getGate().refreshRemote(); // resend the relay state if it was lost
+
 }
 
 //*******************
